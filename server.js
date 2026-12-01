@@ -477,14 +477,10 @@ const adminPassword = new HockeyAdminPassword(ADMIN_PASSWORD, ADMIN_TOKEN_SECRET
 if (process.env.RENDER === 'true' || process.env.NODE_ENV === 'production') {
     const required = [
         'ADMIN_PASSWORD',
-        'GOALIE_PASSWORD',
-        'PAYMENT_PASSWORD',
         'ADMIN_TOKEN_SECRET',
+        'COLLECTOR_PASSWORD',
         'DATABASE_URL',
-        'DEFAULT_SIGNUP_CODE',
-        'DEFAULT_GAME_TIME',
-        'DEFAULT_GAME_LOCATION',
-        'PAYMENT_EMAIL'
+        'GOALIE_PASSWORD'
     ];
 
     const missing = required.filter(
@@ -498,11 +494,7 @@ if (process.env.RENDER === 'true' || process.env.NODE_ENV === 'production') {
         );
     }
 
-    if (!/^\d{4}$/.test(process.env.DEFAULT_SIGNUP_CODE.trim())) {
-        throw new Error('DEFAULT_SIGNUP_CODE must contain four digits');
-    }
-
-    if (process.env.ADMIN_TOKEN_SECRET.length < 32) {
+    if (process.env.ADMIN_TOKEN_SECRET.trim().length < 32) {
         throw new Error('ADMIN_TOKEN_SECRET must contain at least 32 characters');
     }
 }
@@ -12767,7 +12759,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 // Initialize and start
-const PAYMENT_PASSWORD = readSecretOrEnv('PAYMENT_PASSWORD', 'PAYMENT_PASSWORD_FILE') || String(process.env.COLLECTOR_PASSWORD || '').trim();
+const PAYMENT_PASSWORD = String(process.env.COLLECTOR_PASSWORD || '').trim();
 function isPaymentExcludedPlayer(player = {}) {
     const first = String(player.firstName || '').trim().toLowerCase();
     const last = String(player.lastName || '').trim().toLowerCase();
@@ -13392,7 +13384,7 @@ app.get('/payment', (req, res) => {
 registerPortalRoute('post', '/api/collector/login', adminLoginLimiter, (req, res) => {
     if (!requirePaymentPageEnabled(req, res)) return;
     const { password, rememberMe } = req.body || {};
-    if (!PAYMENT_PASSWORD) return res.status(503).json({ error: 'PAYMENT_PASSWORD or COLLECTOR_PASSWORD is not configured.' });
+    if (!PAYMENT_PASSWORD) return res.status(503).json({ error: 'COLLECTOR_PASSWORD is not configured.' });
     if (!authSecurity.validRolePassword('payment', password, PAYMENT_PASSWORD)) return authSecurity.fail(req, res);
     authSecurity.success(req);
     

@@ -2,27 +2,100 @@
 
 Phan's Hockey Portal
 
-Unified source code supporting independent Friday,
-Sunday and Test hockey portals.
+## Hosting
 
-## Hosting Architecture
-
-- GitHub: application source code
+- GitHub: shared application source
 - Render: Docker web services
 - Neon.tech: PostgreSQL databases
-- Render environment variables: passwords and secrets
 
-## Portal Deployments
+## Portals
 
-| Portal | Render URL |
-|---|---|
-| Test | https://hockeytest.onrender.com |
-| Friday | https://fridayhockey.onrender.com |
-| Sunday | https://sundayhockey.onrender.com |
+- https://hockeytest.onrender.com
+- https://fridayhockey.onrender.com
+- https://sundayhockey.onrender.com
 
-All three services use the same GitHub repository.
-Each service must have independent environment variables
-and a separate Neon PostgreSQL database.
+Each portal uses its existing independent Neon database.
+
+## Render Environment Variables
+
+Retain the seven existing environment variables:
+
+ADMIN_PASSWORD
+ADMIN_TOKEN_SECRET
+AUTO_RECONCILE_LOCAL_TO_DB
+COLLECTOR_PASSWORD
+DATABASE_URL
+GOALIE_PASSWORD
+REQUEST_SELF_HEAL_ENABLED
+
+No additional manually configured variables are required.
+
+ADMIN_TOKEN_SECRET must contain at least 32 characters.
+
+AUTO_RECONCILE_LOCAL_TO_DB is retained for compatibility.
+The current application does not actively use this variable.
+
+REQUEST_SELF_HEAL_ENABLED retains its existing behavior.
+
+Never publish actual passwords, secrets or database URLs.
+
+## Neon PostgreSQL
+
+Retain each portal's existing DATABASE_URL.
+
+Use sslmode=verify-full for TLS certificate verification.
+
+Back up existing databases before deployment.
+
+Do not connect multiple portals to the same database.
+
+Application startup may initialize or migrate database
+tables and settings.
+
+## Render Deployment
+
+Runtime: Docker
+Dockerfile: ./Dockerfile
+Root directory: repository root
+Health check path: /health
+
+Render automatically supplies the application port
+and external service URL.
+
+## Portal Settings
+
+Game schedules, registration codes, payment email,
+regular players, capacity and other portal settings
+are managed through Admin and PostgreSQL.
+
+Existing database settings should be retained.
+
+New databases require initial portal configuration
+through Admin before accepting registrations.
+
+## Authentication
+
+MFA, trusted MFA devices and persistent IP lockouts
+are removed from this export.
+
+Administrator, goalie and collector password
+authentication remains enabled.
+
+Passwords are configured through Render.
+
+JWT authentication, CSRF protection, role isolation
+and basic login throttling remain enabled.
+
+## Runtime Storage
+
+The application runs as non-root UID 20001.
+
+Runtime files are stored under /app/state.
+
+Without a persistent disk, local session state
+and local backup files may be lost on redeployment.
+
+Neon remains the primary database.
 
 ## Deployment Order
 
@@ -30,166 +103,15 @@ and a separate Neon PostgreSQL database.
 2. Friday
 3. Sunday
 
-Validate the Test portal before deploying production portals.
+Verify the Test portal before deploying production.
 
-## GitHub Setup
+Check authentication, existing database settings,
+registration, cancellation, waitlist promotion,
+capacity enforcement, roster release, payment
+announcements and scheduled operations.
 
-Extract the ZIP archive.
-Upload the contents of the PI4Hockey directory
-to the root of your GitHub repository.
+## Raspberry Pi Production Server
 
-Include hidden configuration files.
-
-Do not upload production database backups,
-passwords, credentials or runtime state.
-
-## Render Configuration
-
-For each existing Render web service:
-
-- Runtime: Docker
-- Dockerfile: ./Dockerfile
-- Root directory: repository root
-- Health check path: /health
-- Branch: your selected deployment branch
-
-Render supplies the application port.
-
-## Neon PostgreSQL
-
-Use your existing Neon databases if compatible.
-
-Each portal must connect only to its intended database.
-
-Use the Neon connection string in DATABASE_URL.
-Pooled Neon connection strings are supported by the driver.
-
-Configure sslmode=verify-full for TLS certificate
-and hostname verification.
-
-Never commit actual connection strings to GitHub.
-
-Back up existing Neon databases before deploying
-against them. Application startup initializes database
-tables and may perform schema or settings updates.
-
-No Render-managed PostgreSQL database is required.
-
-## Required Environment Variables
-
-Configure privately in each Render web service.
-
-ADMIN_PASSWORD
-GOALIE_PASSWORD
-PAYMENT_PASSWORD
-ADMIN_TOKEN_SECRET
-DATABASE_URL
-DEFAULT_SIGNUP_CODE
-DEFAULT_GAME_TIME
-DEFAULT_GAME_LOCATION
-PAYMENT_EMAIL
-
-ADMIN_TOKEN_SECRET must contain at least 32 characters.
-Use a unique cryptographically random secret per portal.
-
-DEFAULT_SIGNUP_CODE must contain exactly four digits.
-
-## Recommended Environment Variables
-
-NODE_ENV=production
-PORTAL_TIMEZONE=America/Toronto
-DEFAULT_SKATER_CAPACITY=20
-DEFAULT_MAX_GOALIES=2
-DEFAULT_CANCELLATION_CUTOFF_HOURS=5
-STRICT_DATABASE_MODE=true
-RL_ADMIN_LOGIN_MAX=20
-PGPOOL_MAX=5
-
-Set LEAGUE_NAME appropriately for each portal.
-
-Set APP_BASE_URL, PUBLIC_BASE_URL and
-CORS_ALLOWED_ORIGINS to the corresponding HTTPS
-Render hostname.
-
-See .env.example for the complete configuration template.
-
-## Authentication
-
-Administrator, goalie and payment passwords
-are managed through Render environment variables.
-
-MFA enrollment, MFA device trust, persistent IP lockouts
-and in-portal password rotation are removed from this export.
-
-Application password authentication remains enabled.
-
-JWT authentication, role isolation, session expiration,
-CSRF protection and basic login request throttling remain.
-
-Changing a password requires updating the corresponding
-Render environment variable and restarting the service.
-
-## Runtime Storage
-
-PostgreSQL is the primary database.
-
-The container runs as a non-root user, UID 20001.
-
-Local runtime files are stored under /app/state.
-
-Without a persistent disk, local session state and local
-backup files may be lost during Render redeployment.
-
-If using a Render persistent disk, verify that UID 20001
-has write access to the mounted directory.
-
-Use independent Neon backups for database recovery.
-
-## Initial Portal Configuration
-
-After deployment, verify through Admin:
-
-- Game day, time and location
-- Roster release schedule
-- Weekly reset schedule
-- Registration lock and reopening schedule
-- Cancellation cutoff
-- Registration code
-- Regular skaters and goalies
-- Payment email
-- Holiday game presets
-- Player capacity
-- Payment page controls
-
-Existing database settings may override environment defaults.
-
-For a new database, add regular players through Admin.
-
-No production player records or database contents
-are included in this repository.
-
-## Validation
-
-Before deploying Friday and Sunday, verify on Test:
-
-- Health endpoint
-- Administrator login
-- Goalie login
-- Payment login
-- Player registration and cancellation
-- Waitlist promotion
-- Player capacity enforcement
-- Roster release
-- Payment announcement
-- Team balancing
-- Weekly reset
-- Database persistence after restart
-
-## Local PI4Hockey Server
-
-This repository is a separate Render deployment export.
-
-It does not replace or modify the Raspberry Pi production
-portals, local Caddy configuration, backup schedules,
-or local production databases.
+This export is independent of the local PI4Hockey
+production applications and databases.
 

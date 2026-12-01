@@ -23,7 +23,7 @@ class HockeyAuthSecurity {
     roleVersion(role) {
         const password = role === 'goalie'
             ? process.env.GOALIE_PASSWORD
-            : process.env.PAYMENT_PASSWORD || process.env.COLLECTOR_PASSWORD;
+            : process.env.COLLECTOR_PASSWORD;
 
         const secret = process.env.ADMIN_TOKEN_SECRET;
         if (!secret) throw new Error('ADMIN_TOKEN_SECRET is required');
