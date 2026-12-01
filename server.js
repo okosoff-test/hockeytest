@@ -23,10 +23,10 @@ const jwt = require('jsonwebtoken');
 const cron = require('node-cron');
 const { Pool } = require('pg');
 const { HockeyAuthSecurity } = require('./hockey-auth-security');
-const { HockeyAdminMfa } = require('./hockey-admin-mfa');
-const { HockeyAdminPassword, validNewPassword } = require('./hockey-admin-password');
+
+const { HockeyAdminPassword } = require('./hockey-admin-password');
 const app = express();
-// SECURITY-HARDENING-2026-10-31: persistent per-IP lockouts and role credential rotation.
+// Render authentication: environment-managed credentials.
 const authSecurity = new HockeyAuthSecurity();
 const PORT = process.env.PORT || 3000;
 
@@ -59,7 +59,7 @@ const pgConnection = LOCAL_PG_HOST ? {
     ssl: false // Docker private network: no TLS termination inside the host
 } : {
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: { rejectUnauthorized: true }
 };
 const pool = HAS_DB ? new Pool({
     ...pgConnection,
@@ -389,7 +389,7 @@ function registerPortalRoute(method, path, ...handlers) {
 // Normal runtime reads from saved settings, not hidden fallback literals.
 const PORTAL_BOOTSTRAP_DEFAULTS = {
     timezone: 'America/Toronto',
-    signupCode: '9855',
+    signupCode: '',
     gameLocation: 'Capri Recreation Complex',
     gameTime: 'Friday 9:30 PM'
 };
@@ -446,6 +446,18 @@ function normalizeSkaterCapacity(value, fallback = MAX_SKATERS) {
 let skaterCapacity = MAX_SKATERS;
 function getMaxRosterSpots() { return skaterCapacity + maxGoalies; }
 let remainingSkaterSpots = skaterCapacity;
+
+function calculateRemainingSkaterSpots() {
+    return Math.max(
+        0,
+        skaterCapacity - players.filter(p => !p.isGoalie).length
+    );
+}
+
+function refreshRemainingSkaterSpots() {
+    remainingSkaterSpots = calculateRemainingSkaterSpots();
+    return remainingSkaterSpots;
+}
 let players = []; 
 let waitlist = [];
 let cancelledRegistrations = [];
@@ -458,8 +470,43 @@ if (!configuredAdminTokenSecret) {
 const ADMIN_REMEMBER_TOKEN_TTL_DAYS = 1; // hardening: max 24h for remember-me sessions
 const ADMIN_SESSION_TOKEN_TTL_HOURS = Number(process.env.ADMIN_SESSION_HOURS || 12);
 const ADMIN_SESSION_FILE = process.env.ADMIN_SESSION_FILE || './admin-sessions.json';
-const adminMfa = new HockeyAdminMfa();
-const adminPassword = new HockeyAdminPassword(ADMIN_PASSWORD);
+
+const adminPassword = new HockeyAdminPassword(ADMIN_PASSWORD, ADMIN_TOKEN_SECRET);
+
+// Render deployment: credentials must be configured externally.
+if (process.env.RENDER === 'true' || process.env.NODE_ENV === 'production') {
+    const required = [
+        'ADMIN_PASSWORD',
+        'GOALIE_PASSWORD',
+        'PAYMENT_PASSWORD',
+        'ADMIN_TOKEN_SECRET',
+        'DATABASE_URL',
+        'DEFAULT_SIGNUP_CODE',
+        'DEFAULT_GAME_TIME',
+        'DEFAULT_GAME_LOCATION',
+        'PAYMENT_EMAIL'
+    ];
+
+    const missing = required.filter(
+        key => !String(process.env[key] || '').trim()
+    );
+
+    if (missing.length) {
+        throw new Error(
+            'Missing required environment variables: ' +
+            missing.join(', ')
+        );
+    }
+
+    if (!/^\d{4}$/.test(process.env.DEFAULT_SIGNUP_CODE.trim())) {
+        throw new Error('DEFAULT_SIGNUP_CODE must contain four digits');
+    }
+
+    if (process.env.ADMIN_TOKEN_SECRET.length < 32) {
+        throw new Error('ADMIN_TOKEN_SECRET must contain at least 32 characters');
+    }
+}
+
 
 // Game details - FRIDAY HOCKEY
 let gameLocation = PORTAL_DEFAULTS.gameLocation;
@@ -1231,19 +1278,7 @@ let regularGoaliesByDay = JSON.parse(JSON.stringify(DEFAULT_REGULAR_GOALIES_BY_D
 // Supported keys: everyday, friday, sunday, wednesday, saturday, etc.
 // protected: false is recommended for most regulars so they can still cancel from the signup page.
 const DEFAULT_REGULAR_SKATERS_BY_DAY = {
-    everyday: [
-        {
-            firstName: "Phan",
-            lastName: "Ly",
-            phone: "(519) 566-9288",
-            rating: 6,
-            isGoalie: false,
-            isFree: true,
-            paymentMethod: "FREE",
-            protected: false,
-            adminOnlyRemove: false
-        }
-    ],
+    everyday: [],
     friday: [],
     sunday: []
 };
@@ -1581,7 +1616,7 @@ function getWeeklyCarryoverPlayersFromRoster() {
 }
 
 function buildRosterReleasePaymentAnnouncement() {
-    const email = String(paymentEmail || '').trim() || 'payments@example.com';
+    const email = String(paymentEmail || '').trim() || '';
     return `Etransfer: ${email}\n{spots}\n{joinMessage}`;
 }
 
@@ -1666,7 +1701,7 @@ let customTitle = `Phan's ${getGameDayName()} Hockey`;
 let announcementEnabled = false;
 let announcementText = '';
 let announcementImages = [];
-let paymentEmail = String(process.env.PAYMENT_EMAIL || 'payments@example.com').trim();
+let paymentEmail = String(process.env.PAYMENT_EMAIL || '').trim();
 let rosterReleaseAnnouncementText = buildRosterReleasePaymentAnnouncement();
 let collectorPageEnabled = false; // Payment page ON/OFF toggle from main admin; defaults OFF until enabled
 
@@ -2954,7 +2989,7 @@ async function addAutoPlayers(
             players.push(newPlayer);
 
             if (!autoPlayer.isGoalie) {
-                remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1);
+                refreshRemainingSkaterSpots();
             }
 
             addedCount++;
@@ -4546,6 +4581,7 @@ async function runProtectedMutation(reason, req, mutateFn, extras = {}) {
 
     try {
         await mutateFn();
+        refreshRemainingSkaterSpots();
         const saveResult = await saveData(normalizedReason);
         if (!saveResult || !saveResult.ok) {
             throw new Error(saveResult?.error || 'Durable save failed');
@@ -7646,7 +7682,7 @@ registerPortalRoute('get', '/api/status', (req, res) => {
     }));
     
     res.json({
-        playerSpotsRemaining: remainingSkaterSpots > 0 ? remainingSkaterSpots : 0,
+        playerSpotsRemaining: calculateRemainingSkaterSpots(),
         goalieCount: goalieCount,
         goalieSpotsAvailable: maxGoalies - goalieCount,
         maxGoalies: maxGoalies,
@@ -7655,7 +7691,7 @@ registerPortalRoute('get', '/api/status', (req, res) => {
         timezone: PORTAL_DEFAULTS.timezone,
         portalDefaults: PORTAL_DEFAULTS,
         totalPlayers: players.length,
-        isFull: remainingSkaterSpots === 0,
+        isFull: calculateRemainingSkaterSpots() === 0,
         waitlistCount: waitlist.length,
         waitlist: publicWaitlist,
         requireCode: requirePlayerCode,
@@ -7929,7 +7965,7 @@ registerPortalRoute('post', '/api/register-init', registrationLimiter, async (re
         return res.status(400).json({ error: "Skill profile changed. Please review your calculated rating and try again." });
     }
 
-    const shouldWaitlistNewSkater = remainingSkaterSpots <= 0;
+    const shouldWaitlistNewSkater = calculateRemainingSkaterSpots() <= 0;
 
     if (shouldWaitlistNewSkater) {
         const waitlistPlayer = hydratePlayerRatingProfile({
@@ -8058,7 +8094,7 @@ registerPortalRoute('post', '/api/register-final', async (req, res) => {
     }
     
     // This route already holds the shared portal state lock.
-    if (remainingSkaterSpots <= 0) {
+    if (calculateRemainingSkaterSpots() <= 0) {
         return res.status(409).json({
             error: "The last available spot has been taken. Please restart registration to join the waitlist."
         });
@@ -8113,7 +8149,7 @@ registerPortalRoute('post', '/api/register-final', async (req, res) => {
             }
 
             players.push(newPlayer);
-            remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1);
+            refreshRemainingSkaterSpots();
 
             if (rosterWasReleased) {
                 rebalanceReleasedRoster('post-release-signup-open-spot');
@@ -8271,11 +8307,19 @@ registerPortalRoute('post', '/api/cancel-registration', cancelRegistrationLimite
                     });
 
                     const removedPlayer = players.splice(livePlayerIndex, 1)[0];
-                    if (!removedPlayer.isGoalie) remainingSkaterSpots = Math.min(skaterCapacity, remainingSkaterSpots + 1);
+                    if (!removedPlayer.isGoalie) refreshRemainingSkaterSpots();
 
                     const removedPlayerTeam = removedPlayer.team === 'White' || removedPlayer.team === 'Dark' ? removedPlayer.team : null;
                     const rosterWasReleased = getEffectiveRosterReleasedState();
-                    const waitlistPlayer = extractWaitlistPlayerToPromote({ preferGoalie: !!removedPlayer.isGoalie });
+                    const hasActualVacancy = removedPlayer.isGoalie
+                        ? isGoalieSpotsAvailable()
+                        : calculateRemainingSkaterSpots() > 0;
+
+                    const waitlistPlayer = hasActualVacancy
+                        ? extractWaitlistPlayerToPromote({
+                            preferGoalie: !!removedPlayer.isGoalie
+                        })
+                        : null;
                     if (waitlistPlayer) {
                         const assignedTeam = rosterWasReleased && removedPlayerTeam ? removedPlayerTeam : null;
 
@@ -8288,7 +8332,7 @@ registerPortalRoute('post', '/api/cancel-registration', cancelRegistrationLimite
                         });
 
                         players.push(promotedPlayer);
-                        if (!promotedPlayer.isGoalie) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1);
+                        if (!promotedPlayer.isGoalie) refreshRemainingSkaterSpots();
 
                         if (rosterWasReleased) {
                             rebalanceReleasedRoster('player-cancel-waitlist-auto-promotion');
@@ -8431,8 +8475,8 @@ registerPortalRoute('post', '/api/admin/check-session', (req, res) => {
     });
 });
 
-registerPortalRoute('post', '/api/admin/login', (req, res, next) => authSecurity.check(req, res, next), (req, res) => {
-    const { password, rememberMe, mfaCode, trustMfaDevice, stayLoggedIn } = req.body || {};
+registerPortalRoute('post', '/api/admin/login', adminLoginLimiter, (req, res) => {
+    const { password, rememberMe, stayLoggedIn } = req.body || {};
     const wantsPersistentSession = stayLoggedIn === true;
     if (!hasConfiguredAdminPassword()) {
         return res.status(500).json({ success:false, error:'ADMIN_PASSWORD is not configured on the server' });
@@ -8440,26 +8484,6 @@ registerPortalRoute('post', '/api/admin/login', (req, res, next) => authSecurity
     if (!isValidAdminPassword(password)) {
         addAdminAuditEntry('login_failed',req,{reason:'invalid_password'});
         return authSecurity.fail(req,res);
-    }
-    if (adminMfa.enabled) {
-        const trusted=adminMfa.isTrusted(req);
-        if (!trusted && !mfaCode) {
-            return res.status(401).json({ success:false, mfaRequired:true,
-                error:'Enter your six-digit authenticator or recovery code.' });
-        }
-        if (!trusted) {
-            let valid=false;
-            try { valid=adminMfa.verify(mfaCode); }
-            catch(err) {console.error('MFA login error:',err.message);return res.status(500).json({error:'MFA verification unavailable.'});}
-            if (!valid) {
-                addAdminAuditEntry('mfa_failed',req);
-                return authSecurity.fail(req,res);
-            }
-            if (trustMfaDevice === true) {
-                try { adminMfa.trust(req,res); }
-                catch(err) {console.error('Could not trust MFA device:',err.message); /* login still requires verified MFA */}
-            }
-        }
     }
     if (wantsPersistentSession) {
         if (!issuePersistentAdminSession(req, res)) {
@@ -8473,7 +8497,7 @@ registerPortalRoute('post', '/api/admin/login', (req, res, next) => authSecurity
     authSecurity.success(req);
     const sessionToken = createAdminSessionToken(rememberMe !== false);
     const decoded = decodeAdminSession(sessionToken);
-    addAdminAuditEntry('login_success',req,{ mfa:adminMfa.enabled, trustedDevice:adminMfa.isTrusted(req),
+    addAdminAuditEntry('login_success',req,{ 
         expiresAt: decoded?.exp ? new Date(decoded.exp*1000).toISOString() : null });
     res.json({
         success:true,sessionToken,remember:rememberMe!==false,
@@ -8481,180 +8505,6 @@ registerPortalRoute('post', '/api/admin/login', (req, res, next) => authSecurity
         expiresInHours:rememberMe===false?ADMIN_SESSION_TOKEN_TTL_HOURS:null,
         expiresAt:decoded?.exp ? new Date(decoded.exp*1000).toISOString():null
     });
-});
-
-// ADMIN-MFA-V1: optional TOTP enrollment; enabled only after administrator confirms a code.
-registerPortalRoute('get', '/api/admin/mfa/status', (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
-    return res.json(adminMfa.status());
-});
-registerPortalRoute('post', '/api/admin/mfa/setup', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
-    if (!isValidAdminPassword(req.body?.password)) return authSecurity.fail(req,res);
-    if (adminMfa.enabled) return res.status(409).json({error:'MFA is already enabled.'});
-    try {
-        const issuer = String(process.env.HOCKEY_MFA_ISSUER || process.env.LEAGUE_NAME || 'Phans Hockey Portal').slice(0,80);
-        const setup=adminMfa.beginSetup(issuer);
-        addAdminAuditEntry('mfa_setup_started',req);
-        return res.json({success:true, ...setup});
-    } catch(error) {console.error('MFA setup error:',error.message);return res.status(500).json({error:'Could not start MFA enrollment.'});}
-});
-registerPortalRoute('post', '/api/admin/mfa/confirm', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
-    try {
-        const codes=adminMfa.confirmSetup(req.body?.code);
-        if (!codes) return authSecurity.fail(req,res);
-        authSecurity.success(req);
-        // Invalidate old sessions after MFA enrollment. Next login must satisfy TOTP.
-        adminSessionState.logoutAllAfter=Math.floor(Date.now()/1000);
-        adminSessionState.revokedJtis={};
-        adminSessionState.persistentDevices={};
-        adminSessionState.persistentEnrollment=null;
-        if (!saveAdminSessionState()) {
-            return res.status(503).json({error:'MFA enabled, but session revocation could not be saved.'});
-        }
-        revokePersistentAdminSession(req,res);
-        addAdminAuditEntry('mfa_enabled',req);
-        return res.json({success:true,recoveryCodes:codes,message:'Save the recovery codes now. They are displayed only once.'});
-    } catch(error) {console.error('MFA confirmation error:',error.message);return res.status(500).json({error:'Could not enable MFA.'});}
-});
-registerPortalRoute('post', '/api/admin/mfa/revoke-devices', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
-    if (!isValidAdminPassword(req.body?.password) || !adminMfa.enabled || !adminMfa.verify(req.body?.code)) return authSecurity.fail(req,res);
-    adminMfa.revokeTrusted(res);
-    adminSessionState.logoutAllAfter=Math.floor(Date.now()/1000);
-    adminSessionState.revokedJtis={};
-    adminSessionState.persistentDevices={};
-    adminSessionState.persistentEnrollment=null;
-
-    if (!saveAdminSessionState()) {
-        return res.status(503).json({
-            error:'Trusted devices revoked, but administrator session revocation could not be saved.'
-        });
-    }
-
-    revokePersistentAdminSession(req,res);
-    authSecurity.success(req);
-    addAdminAuditEntry('mfa_trusted_devices_revoked',req);
-    return res.json({success:true,sessionsRevoked:true});
-});
-registerPortalRoute('post', '/api/admin/mfa/disable', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
-    if (!isValidAdminPassword(req.body?.password) || !adminMfa.enabled || !adminMfa.verify(req.body?.code)) return authSecurity.fail(req,res);
-    adminMfa.disable(res); authSecurity.success(req);
-    adminSessionState.logoutAllAfter=Math.floor(Date.now()/1000);
-    adminSessionState.revokedJtis={};
-    adminSessionState.persistentDevices={};
-    adminSessionState.persistentEnrollment=null;
-    if (!saveAdminSessionState()) {
-        return res.status(503).json({error:'MFA disabled, but session revocation could not be saved.'});
-    }
-    revokePersistentAdminSession(req,res);
-    addAdminAuditEntry('mfa_disabled',req);
-    return res.json({success:true});
-});
-
-// HOCKEY-IP-LOCK-TOGGLE-V1: per-portal, Admin-only; security setting stored in /state.
-registerPortalRoute('get', '/api/admin/security/ip-lock', (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Admin session required.'});
-    res.setHeader('Cache-Control','no-store');
-    return res.json({enabled:authSecurity.state.lockoutEnabled!==false,mfaEnabled:adminMfa.enabled});
-});
-registerPortalRoute('post', '/api/admin/security/ip-lock', (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Admin session required.'});
-    const {enabled,currentPassword,mfaCode} = req.body || {};
-    if (typeof enabled!=='boolean') return res.status(400).json({error:'Enabled must be true or false.'});
-    if (!isValidAdminPassword(currentPassword)) {
-        addAdminAuditEntry('ip_lock_change_denied',req,{reason:'invalid_password'});
-        return res.status(403).json({error:'Current Admin password is incorrect.'});
-    }
-    // Always require a fresh second factor when MFA is enrolled, including on trusted browsers.
-    if (adminMfa.enabled) {
-        let verified=false;
-        try { verified=adminMfa.verify(mfaCode); }
-        catch(e) {console.error('IP-lock MFA verification failed:',e.message);
-            return res.status(500).json({error:'MFA verification unavailable.'}); }
-        if (!verified) return res.status(403).json({error:'A fresh MFA or recovery code is required.'});
-    }
-    try {
-        authSecurity.setLockoutEnabled(enabled);
-        addAdminAuditEntry('ip_lock_setting_changed',req,{enabled});
-        res.setHeader('Cache-Control','no-store');
-        return res.json({success:true,enabled});
-    } catch(e) {
-        console.error('IP lockout setting save failed:',e.message);
-        return res.status(500).json({error:'Could not persist IP lockout setting.'});
-    }
-});
-
-// ADMIN-PASSWORD-ROTATION-V1: MFA required even if browser is trusted.
-registerPortalRoute('post', '/api/admin/security/change-admin-password', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Admin session required.'});
-    if (!adminMfa.enabled) return res.status(409).json({error:'Enable Admin MFA before changing the Admin password.'});
-    const {currentPassword,newPassword,confirmPassword,mfaCode}=req.body || {};
-    if (!validNewPassword(newPassword)) {
-        return res.status(400).json({error:'Use 12–128 characters, without leading/trailing spaces or control characters.'});
-    }
-    if (newPassword !== confirmPassword) return res.status(400).json({error:'New passwords do not match.'});
-    if (isValidAdminPassword(newPassword)) return res.status(400).json({error:'Choose a different Admin password.'});
-    if (!isValidAdminPassword(currentPassword)) {
-        addAdminAuditEntry('admin_password_change_failed',req,{reason:'invalid_current_password'});
-        return authSecurity.fail(req,res);
-    }
-    let verified=false;
-    try { verified=adminMfa.verify(mfaCode); }
-    catch(err) { console.error('Admin password MFA check failed:',err.message);
-        return res.status(500).json({error:'MFA verification unavailable.'}); }
-    if (!verified) {
-        addAdminAuditEntry('admin_password_change_failed',req,{reason:'invalid_mfa'});
-        return authSecurity.fail(req,res);
-    }
-    try {
-        // Revoke trusted browser tokens before rotating the credential. If rotation
-        // later fails, trust is still revoked but the previous password remains valid.
-        adminMfa.revokeTrusted(res);
-        const credentialVersion=adminPassword.rotate(newPassword);
-        // Password-version changes invalidate all existing JWTs and
-        // persistent browser credentials immediately.
-        adminSessionState.persistentDevices = {};
-        adminSessionState.persistentEnrollment = null;
-
-        if (!saveAdminSessionState()) {
-            console.error('Could not persist session cleanup after password rotation');
-            return res.status(503).json({
-                error: 'Password changed, but session cleanup could not be saved. Contact the administrator.'
-            });
-        }
-
-        // Clear this browser's persistent credential as well.
-        revokePersistentAdminSession(req, res);
-        authSecurity.success(req);
-        addAdminAuditEntry('admin_password_changed',req,{credentialVersion,trustedDevicesRevoked:true});
-        res.setHeader('Cache-Control','no-store');
-        return res.json({success:true,sessionsRevoked:true,trustedDevicesRevoked:true});
-    } catch(err) {
-        console.error('Admin password rotation error:',err.message);
-        return res.status(500).json({error:'Could not save new Admin credential. Please check server logs.'});
-    }
-});
-
-// Security: only a validated admin JWT may rotate goalie or payment passwords.
-registerPortalRoute('post', '/api/admin/security/change-role-password', (req, res) => {
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Admin authentication required' });
-    const role = req.body?.role;
-    const password = req.body?.newPassword;
-    if (role !== 'goalie' && role !== 'payment') return res.status(400).json({ error: 'Only goalie and payment passwords can be changed here.' });
-    if (typeof password !== 'string' || password.length < 6 || password.length > 128 || password !== password.trim()) {
-        return res.status(400).json({ error: 'Password must contain 6–128 characters and no leading or trailing spaces.' });
-    }
-    try {
-        authSecurity.setRolePassword(role, password);
-        addAdminAuditEntry('role_password_changed', req, { role });
-        return res.json({ success: true, message: `${role} password changed. Previous ${role} sessions are no longer valid.` });
-    } catch (error) {
-        console.error('Could not persist changed role password:', error.message);
-        return res.status(500).json({ error: 'Could not save the new password. Try again.' });
-    }
 });
 
 registerPortalRoute('post', '/api/admin/logout', (req, res) => {
@@ -11729,7 +11579,7 @@ registerPortalRoute('post', '/api/admin/add-waitlist-to-released-roster-no-rebal
             // Direct add only. Deliberately DO NOT call rebalanceReleasedRoster().
             waitlist.splice(index, 1);
             players.push(newPlayer);
-            if (!player.isGoalie) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1);
+            if (!player.isGoalie) refreshRemainingSkaterSpots();
             syncCurrentWeekTeamsFromPlayers();
         }, { waitlistId, promotedPlayerId: newPlayer.id, assignTeam: team, rebalanced: false });
     } catch (err) {
@@ -11760,7 +11610,7 @@ registerPortalRoute('post', '/api/admin/promote-waitlist', async (req, res) => {
         await runProtectedMutation('promote-waitlist', req, async () => {
             waitlist.splice(index, 1);
             players.push(newPlayer);
-            if (!player.isGoalie) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1);
+            if (!player.isGoalie) refreshRemainingSkaterSpots();
             if (releasedForPromotion) {
                 rebalanceReleasedRoster('admin-promote-waitlist');
             }
@@ -11818,7 +11668,7 @@ registerPortalRoute('post', '/api/admin/add-player', async (req, res) => {
         return res.json({ success: true, player: waitlistPlayer, inWaitlist: true });
     }
     if (isGoalieBool && !isGoalieSpotsAvailable()) return res.status(400).json({ error: "Goalie spots are full (maximum 2)." });
-    if (!isGoalieBool && remainingSkaterSpots <= 0) return res.status(400).json({ error: "Skater spots are full. Add this player to the waitlist instead." });
+    if (!isGoalieBool && calculateRemainingSkaterSpots() <= 0) return res.status(400).json({ error: "Skater spots are full. Add this player to the waitlist instead." });
     const nowIso = new Date().toISOString();
     const isLateRosterAddition = getEffectiveRosterReleasedState();
     const newPlayer = hydratePlayerRatingProfile({
@@ -11846,7 +11696,7 @@ registerPortalRoute('post', '/api/admin/add-player', async (req, res) => {
     applyPersistentPlayerNickname(newPlayer);
         applyPersistentAdminRating(newPlayer);
         applyPersistentPiaPayment(newPlayer);
-    try { await runProtectedMutation('admin-add-player', req, async () => { players.push(newPlayer); if (!isGoalieBool) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1); if (isLateRosterAddition) rebalanceReleasedRoster('admin-add-player-after-release'); }, { playerId: newPlayer.id, rosterReleased, assignTeam: teamForLateAdd }); }
+    try { await runProtectedMutation('admin-add-player', req, async () => { players.push(newPlayer); if (!isGoalieBool) refreshRemainingSkaterSpots(); if (isLateRosterAddition) rebalanceReleasedRoster('admin-add-player-after-release'); }, { playerId: newPlayer.id, rosterReleased, assignTeam: teamForLateAdd }); }
     catch (err) { console.error('Error adding player:', err); return res.status(500).json({ error: "Failed to add player safely" }); }
     res.json({ success: true, player: newPlayer, inWaitlist: false, assignTeam: newPlayer.team, rosterReleased });
 });
@@ -11865,7 +11715,7 @@ registerPortalRoute('post', '/api/admin/remove-player', async (req, res) => {
         await runProtectedMutation('remove-player', req, async () => {
             const removedPlayer = players.splice(index, 1)[0];
             appendCancellationLog({ id: removedPlayer.id, firstName: removedPlayer.firstName, lastName: removedPlayer.lastName, phone: removedPlayer.phone, rating: removedPlayer.rating, isGoalie: removedPlayer.isGoalie, paymentMethod: removedPlayer.paymentMethod, source: 'players', action: 'removed', cancelledBy: 'admin', cancelledAt: new Date().toISOString() });
-            if (!removedPlayer.isGoalie) remainingSkaterSpots = Math.min(skaterCapacity, remainingSkaterSpots + 1);
+            if (!removedPlayer.isGoalie) refreshRemainingSkaterSpots();
 
             // Admin removal is a direct deletion, including after roster release.
             // Do not promote a waitlisted player or rebalance the remaining teams.
@@ -13185,7 +13035,7 @@ app.get('/goalies', (req, res) => {
     return sendPublic(res, 'goalies.html');
 });
 
-registerPortalRoute('post', '/api/goalies/login', (req, res, next) => authSecurity.check(req, res, next), (req, res) => {
+registerPortalRoute('post', '/api/goalies/login', adminLoginLimiter, (req, res) => {
     const { password, rememberMe } = req.body || {};
     if (!GOALIE_PASSWORD) return res.status(503).json({ error: 'GOALIE_PASSWORD is not configured.' });
     if (!authSecurity.validRolePassword('goalie', password, GOALIE_PASSWORD)) return authSecurity.fail(req, res);
@@ -13539,7 +13389,7 @@ app.get('/payment', (req, res) => {
     return sendPublic(res, 'collector.html');
 });
 
-registerPortalRoute('post', '/api/collector/login', (req, res, next) => authSecurity.check(req, res, next), (req, res) => {
+registerPortalRoute('post', '/api/collector/login', adminLoginLimiter, (req, res) => {
     if (!requirePaymentPageEnabled(req, res)) return;
     const { password, rememberMe } = req.body || {};
     if (!PAYMENT_PASSWORD) return res.status(503).json({ error: 'PAYMENT_PASSWORD or COLLECTOR_PASSWORD is not configured.' });
